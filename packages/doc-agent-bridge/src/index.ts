@@ -47,6 +47,7 @@ export type AgentRespondRequest = {
 
 export type AgentRunResponse = {
   assistantMessage: string
+  commands: DocCommand[]
   document: DocumentModel
   interaction?: AgentInteraction
   results: DocumentPatchResult[]
@@ -76,6 +77,7 @@ export class LocalPlanningAgentBridge implements DocumentAgentBridge {
     const { document, results } = applyDocCommands(request.document, commands)
     return {
       assistantMessage: buildAssistantMessage(commands, results),
+      commands,
       document,
       results,
       source: 'local',
@@ -141,6 +143,7 @@ function applyOagPayload(document: DocumentModel, payload: OagAgentRunPayload): 
   return {
     assistantMessage: payload.assistantMessage
       || (interaction?.type === 'ask_user' ? interaction.question : buildAssistantMessage(commands, applied.results)),
+    commands,
     document: applied.document,
     interaction,
     results: applied.results,
