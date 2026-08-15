@@ -32,6 +32,13 @@ export type AgentInteraction =
 
 export type AgentRunStatus = 'completed' | 'confirmation_required' | 'input_required'
 
+export type AgentStreamEvent =
+  | { delta: string; type: 'text_delta' }
+  | { type: 'message_reset' }
+  | { toolCall: AgentToolCall; type: 'tool_call' }
+
+export type AgentStreamObserver = (event: AgentStreamEvent) => void
+
 export type AgentRunRequest = {
   document: DocumentModel
   message: string
@@ -68,7 +75,9 @@ type OagAgentRunPayload = {
 
 export interface DocumentAgentBridge {
   respond?(request: AgentRespondRequest): Promise<AgentRunResponse>
+  respondStream?(request: AgentRespondRequest, observer: AgentStreamObserver): Promise<AgentRunResponse>
   run(request: AgentRunRequest): Promise<AgentRunResponse>
+  runStream?(request: AgentRunRequest, observer: AgentStreamObserver): Promise<AgentRunResponse>
 }
 
 export class LocalPlanningAgentBridge implements DocumentAgentBridge {
@@ -85,13 +94,23 @@ export class LocalPlanningAgentBridge implements DocumentAgentBridge {
       toolCalls: commands.map((command) => ({ name: command.name, args: command.args as Record<string, unknown> })),
     }
   }
+
+  async runStream(request: AgentRunRequest, observer: AgentStreamObserver): Promise<AgentRunResponse> {
+    const response = await this.run(request)
+    observer({ delta: response.assistantMessage, type: 'text_delta' })
+    return response
+  }
 }
 
 export class OagHttpAgentBridge implements DocumentAgentBridge {
   private respondEndpoint: string
+  private respondStreamEndpoint: string
+  private runStreamEndpoint: string
 
   constructor(private endpoint: string, private sessionId = 'default', respondEndpoint?: string) {
     this.respondEndpoint = respondEndpoint || endpoint.replace(/\/run\/?$/, '/respond')
+    this.runStreamEndpoint = appendStreamPath(endpoint)
+    this.respondStreamEndpoint = appendStreamPath(this.respondEndpoint)
   }
 
   async run(request: AgentRunRequest): Promise<AgentRunResponse> {
@@ -113,6 +132,25 @@ export class OagHttpAgentBridge implements DocumentAgentBridge {
     return applyOagPayload(request.document, payload)
   }
 
+  async runStream(request: AgentRunRequest, observer: AgentStreamObserver): Promise<AgentRunResponse> {
+    const payload = await this.postStream(this.runStreamEndpoint, {
+      document: request.document,
+      message: request.message,
+      session_id: request.sessionId || this.sessionId,
+    }, observer)
+    return applyOagPayload(request.document, payload)
+  }
+
+  async respondStream(request: AgentRespondRequest, observer: AgentStreamObserver): Promise<AgentRunResponse> {
+    const payload = await this.postStream(this.respondStreamEndpoint, {
+      answer: request.answer,
+      approved: request.approved,
+      document: request.document,
+      session_id: request.sessionId || this.sessionId,
+    }, observer)
+    return applyOagPayload(request.document, payload)
+  }
+
   private async post(endpoint: string, body: Record<string, unknown>): Promise<OagAgentRunPayload> {
     const response = await fetch(endpoint, {
       body: JSON.stringify(body),
@@ -125,6 +163,26 @@ export class OagHttpAgentBridge implements DocumentAgentBridge {
     }
     return payload
   }
+
+  private async postStream(endpoint: string, body: Record<string, unknown>, observer: AgentStreamObserver): Promise<OagAgentRunPayload> {
+    const response = await fetch(endpoint, {
+      body: JSON.stringify(body),
+      headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+      method: 'POST',
+    })
+    if (!response.ok) {
+      const payload = await parseOagResponse(response)
+      throw new Error(payload.error || `OAG stream request failed: ${response.status}`)
+    }
+    if (!response.headers.get('content-type')?.includes('text/event-stream') || !response.body) {
+      throw new Error('OAG bridge returned a non-streaming response')
+    }
+    return parseOagEventStream(response.body, observer)
+  }
+}
+
+function appendStreamPath(endpoint: string) {
+  return `${endpoint.replace(/\/$/, '')}/stream`
 }
 
 function applyOagPayload(document: DocumentModel, payload: OagAgentRunPayload): AgentRunResponse {
@@ -220,6 +278,77 @@ async function parseOagResponse(response: Response): Promise<OagAgentRunPayload>
   } catch {
     throw new Error(`OAG bridge returned an invalid response (${response.status})`)
   }
+}
+
+async function parseOagEventStream(stream: ReadableStream<Uint8Array>, observer: AgentStreamObserver): Promise<OagAgentRunPayload> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let eventName = ''
+  let dataLines: string[] = []
+  let ready = false
+  let result: OagAgentRunPayload | undefined
+
+  const dispatch = () => {
+    if (!eventName && !dataLines.length) return
+    const data = parseSseData(dataLines.join('\n'))
+    if (eventName === 'ready') {
+      if (data.protocolVersion !== 'oag-ui-sse/v1') {
+        throw new Error(`Unsupported OAG stream protocol: ${String(data.protocolVersion || 'missing version')}`)
+      }
+      ready = true
+    } else if (eventName === 'text_delta' && typeof data.delta === 'string') {
+      observer({ delta: data.delta, type: 'text_delta' })
+    } else if (eventName === 'message_reset') {
+      observer({ type: 'message_reset' })
+    } else if (eventName === 'tool_call' && isAgentToolCall(data)) {
+      observer({ toolCall: data, type: 'tool_call' })
+    } else if (eventName === 'result') {
+      result = data as OagAgentRunPayload
+    } else if (eventName === 'error') {
+      throw new Error(typeof data.error === 'string' ? data.error : 'OAG stream failed')
+    }
+    eventName = ''
+    dataLines = []
+  }
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (!line) {
+      dispatch()
+    } else if (line.startsWith('event:')) {
+      eventName = line.slice(6).trim()
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart())
+    }
+  }
+
+  while (true) {
+    const { done, value } = await reader.read()
+    buffer += decoder.decode(value, { stream: !done })
+    let lineEnd = buffer.indexOf('\n')
+    while (lineEnd >= 0) {
+      processLine(buffer.slice(0, lineEnd))
+      buffer = buffer.slice(lineEnd + 1)
+      lineEnd = buffer.indexOf('\n')
+    }
+    if (done) break
+  }
+  if (buffer) processLine(buffer)
+  dispatch()
+  if (!ready) throw new Error('OAG stream did not declare its protocol version')
+  if (!result) throw new Error('OAG stream ended without a final result')
+  return result
+}
+
+function parseSseData(value: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(value) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+  } catch {
+    // Report a protocol error below.
+  }
+  throw new Error('OAG stream returned invalid event data')
 }
 
 export function planCommandsFromPrompt(prompt: string, document: DocumentModel): DocCommand[] {

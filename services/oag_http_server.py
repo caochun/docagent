@@ -12,6 +12,7 @@ from run_oag_doc_agent import create_agent, load_project_env
 
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+SSE_PROTOCOL_VERSION = "oag-ui-sse/v1"
 _agent: Any = None
 _agent_error: str | None = None
 _agent_lock = threading.Lock()
@@ -161,13 +162,49 @@ def _collect_agent_events(events) -> dict:
     return response
 
 
+class AgentEventAccumulator:
+    """Collect the final payload while exposing UI-safe events immediately."""
+
+    def __init__(self):
+        self.events: list[dict] = []
+        self.has_text = False
+
+    def consume(self, raw_event: Any) -> list[tuple[str, dict]]:
+        event = _event_dict(raw_event)
+        self.events.append(event)
+        event_type = event.get("type")
+        if event_type == "debug" and event.get("stage") == "request" and self.has_text:
+            self.has_text = False
+            return [("message_reset", {})]
+        if event_type == "text" and isinstance(event.get("content"), str):
+            self.has_text = True
+            return [("text_delta", {"delta": event["content"]})]
+        if event_type == "tool_call" and isinstance(event.get("name"), str):
+            args = event.get("args") if isinstance(event.get("args"), dict) else {}
+            return [("tool_call", {"name": event["name"], "args": args})]
+        return []
+
+    def response(self) -> dict:
+        return _collect_agent_events(self.events)
+
+
+def _run_agent_events(agent, message: str, document: dict, session_id: str):
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("message must be a non-empty string")
+    if not isinstance(document, dict):
+        raise ValueError("document must be an object")
+    return agent.chat_stream_sse(
+        _agent_message(message.strip(), document),
+        session_id=session_id,
+    )
+
+
 def run_agent_request(agent, message: str, document: dict, session_id: str) -> dict:
-    events = agent.chat_stream_sse(_agent_message(message, document), session_id=session_id)
-    return _collect_agent_events(events)
+    return _collect_agent_events(_run_agent_events(agent, message, document, session_id))
 
 
-def respond_to_agent(agent, session_id: str, answer: str | None,
-                     approved: bool | None) -> dict:
+def _prepare_agent_response(agent, session_id: str, answer: str | None,
+                            approved: bool | None):
     pending_tool = agent.pending_tool_name(session_id)
     if not pending_tool:
         raise ValueError("当前会话没有等待处理的智能体交互")
@@ -181,6 +218,14 @@ def respond_to_agent(agent, session_id: str, answer: str | None,
         if not isinstance(approved, bool):
             raise ValueError("approved must be a boolean")
         events = agent.confirm_tool(session_id, approved=approved)
+    return events, session_store, before_count
+
+
+def respond_to_agent(agent, session_id: str, answer: str | None,
+                     approved: bool | None) -> dict:
+    events, session_store, before_count = _prepare_agent_response(
+        agent, session_id, answer, approved,
+    )
     response = _collect_agent_events(events)
     if session_store:
         _merge_commands(response, _commands_from_messages(session_store.get(session_id)[before_count:]))
@@ -207,11 +252,16 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             "error": _agent_error,
             "model": os.getenv("LLM_MODEL") or os.getenv("OPENAI_MODEL", ""),
             "protocolVersion": "oag-ui/v1",
+            "streamProtocolVersion": SSE_PROTOCOL_VERSION,
+            "streaming": True,
             "status": "ok",
         })
 
     def do_POST(self):
-        if self.path not in {"/api/agent/run", "/api/agent/respond"}:
+        if self.path not in {
+            "/api/agent/run", "/api/agent/respond",
+            "/api/agent/run/stream", "/api/agent/respond/stream",
+        }:
             self._send_json(404, {"error": "Not found"})
             return
         if not self._origin_allowed():
@@ -222,28 +272,81 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             session_id = body.get("session_id") or "default"
             if not isinstance(session_id, str):
                 raise ValueError("session_id must be a string")
+            session_id = session_id[:200]
+            if self.path.endswith("/stream"):
+                self._handle_stream_request(body, session_id)
+                return
             with _agent_lock:
                 agent = _get_agent()
                 if self.path == "/api/agent/respond":
                     result = respond_to_agent(
                         agent,
-                        session_id[:200],
+                        session_id,
                         body.get("answer"),
                         body.get("approved"),
                     )
                 else:
-                    message = body.get("message")
-                    document = body.get("document")
-                    if not isinstance(message, str) or not message.strip():
-                        raise ValueError("message must be a non-empty string")
-                    if not isinstance(document, dict):
-                        raise ValueError("document must be an object")
-                    result = run_agent_request(agent, message.strip(), document, session_id[:200])
+                    result = run_agent_request(
+                        agent, body.get("message"), body.get("document"), session_id,
+                    )
             self._send_json(200, result)
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
         except Exception as exc:
             self._send_json(503, {"error": f"智能体服务执行失败: {exc}"})
+
+    def _handle_stream_request(self, body: dict, session_id: str):
+        with _agent_lock:
+            agent = _get_agent()
+            session_store = None
+            before_count = 0
+            if self.path == "/api/agent/respond/stream":
+                events, session_store, before_count = _prepare_agent_response(
+                    agent, session_id, body.get("answer"), body.get("approved"),
+                )
+            else:
+                events = _run_agent_events(
+                    agent, body.get("message"), body.get("document"), session_id,
+                )
+
+            self._start_sse()
+            accumulator = AgentEventAccumulator()
+            try:
+                self._send_sse_event("ready", {"protocolVersion": SSE_PROTOCOL_VERSION})
+                for raw_event in events:
+                    for event_name, payload in accumulator.consume(raw_event):
+                        self._send_sse_event(event_name, payload)
+                result = accumulator.response()
+                if session_store:
+                    _merge_commands(
+                        result,
+                        _commands_from_messages(session_store.get(session_id)[before_count:]),
+                    )
+                self._send_sse_event("result", result)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:
+                try:
+                    self._send_sse_event("error", {
+                        "error": f"智能体服务执行失败: {exc}",
+                    })
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+    def _start_sse(self):
+        self.send_response(200)
+        self._cors_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+    def _send_sse_event(self, event_name: str, value: dict):
+        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        self.wfile.write(f"event: {event_name}\ndata: {payload}\n\n".encode("utf-8"))
+        self.wfile.flush()
 
     def log_message(self, format: str, *args):
         print(f"[oag-http] {self.address_string()} {format % args}")

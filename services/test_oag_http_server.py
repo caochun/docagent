@@ -4,7 +4,7 @@ import unittest
 
 from oag.runtime.events import DebugEvent, PresentationEvent, TextEvent
 
-from oag_http_server import respond_to_agent, run_agent_request
+from oag_http_server import AgentEventAccumulator, respond_to_agent, run_agent_request
 
 
 class FakeAskUserAgent:
@@ -42,6 +42,32 @@ class FakeAskUserAgent:
 
 
 class OagHttpProtocolTest(unittest.TestCase):
+    def test_stream_emits_deltas_and_resets_superseded_text(self):
+        accumulator = AgentEventAccumulator()
+        emitted = []
+        events = [
+            TextEvent(content="我先检查文档。"),
+            DebugEvent(stage="request", content="tool follow-up"),
+            {"type": "tool_call", "name": "doc_set_title", "args": {"title": "周报"}},
+            PresentationEvent(name="doc_set_title", payload={
+                "command": {"name": "doc_set_title", "args": {"title": "周报"}},
+            }),
+            TextEvent(content="标题已更新"),
+            TextEvent(content="。"),
+        ]
+
+        for event in events:
+            emitted.extend(accumulator.consume(event))
+
+        self.assertEqual([name for name, _payload in emitted], [
+            "text_delta", "message_reset", "tool_call", "text_delta", "text_delta",
+        ])
+        self.assertEqual(emitted[0][1]["delta"], "我先检查文档。")
+        self.assertEqual(emitted[-1][1]["delta"], "。")
+        response = accumulator.response()
+        self.assertEqual(response["assistantMessage"], "标题已更新。")
+        self.assertEqual(response["commands"][0]["name"], "doc_set_title")
+
     def test_ask_user_pauses_and_answer_resumes_same_session(self):
         agent = FakeAskUserAgent()
 

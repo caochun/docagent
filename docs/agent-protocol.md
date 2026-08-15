@@ -23,6 +23,43 @@ The bridge consumes OAG `text`, `tool_call`, `tool_result`, `presentation`,
 `question`, and `confirmation_required` events. Document commands come only
 from `presentation.command` payloads and are executed by `@docagent/doc-tools`.
 
+## Streaming Transport
+
+The UI uses the POST-based SSE endpoints while the JSON endpoints above remain
+available for non-streaming clients:
+
+```http
+POST /api/agent/run/stream
+Accept: text/event-stream
+Content-Type: application/json
+```
+
+Resume requests use `POST /api/agent/respond/stream` with the same body and
+`session_id` rules as `/api/agent/respond`.
+
+Each SSE record has an event name and a single JSON data object. The stream
+starts with `ready` and ends with exactly one `result` or `error` event:
+
+```text
+event: ready
+data: {"protocolVersion":"oag-ui-sse/v1"}
+
+event: text_delta
+data: {"delta":"The first text chunk"}
+
+event: tool_call
+data: {"name":"doc_set_title","args":{"title":"Weekly report"}}
+
+event: result
+data: {"protocolVersion":"oag-ui/v1","status":"completed",...}
+```
+
+OAG can begin a new LLM round after a tool call or stop-check retry. In that
+case the bridge emits `message_reset` before subsequent `text_delta` events.
+The UI must clear only the in-progress assistant text; tool calls and prior
+chat turns remain visible. The final `result` payload is authoritative and is
+validated and applied exactly like a completed JSON response.
+
 ## Completed Response
 
 ```json

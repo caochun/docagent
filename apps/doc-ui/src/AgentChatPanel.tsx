@@ -5,6 +5,8 @@ import {
   OagHttpAgentBridge,
   type AgentInteraction,
   type AgentRunResponse,
+  type AgentStreamEvent,
+  type AgentToolCall,
 } from '@docagent/doc-agent-bridge'
 import { createBlockId, type DocumentModel } from '@docagent/doc-tools'
 import { Bot, Check, LoaderCircle, Send, Wrench, X } from 'lucide-react'
@@ -14,6 +16,8 @@ type ChatMessage = {
   id: string
   response?: AgentRunResponse
   role: 'assistant' | 'system' | 'user'
+  streaming?: boolean
+  toolCalls?: AgentToolCall[]
 }
 
 type AgentChatPanelProps = {
@@ -35,77 +39,121 @@ export function AgentChatPanel({ getDocument, onClose, onResponse }: AgentChatPa
   const [pendingInteraction, setPendingInteraction] = useState<AgentInteraction>()
   const [prompt, setPrompt] = useState('')
   const [running, setRunning] = useState(false)
+  const [hasStreamingContent, setHasStreamingContent] = useState(false)
   const [selectedAnswers, setSelectedAnswers] = useState<string[]>([])
   const chatEndRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    chatEndRef.current?.scrollIntoView({ behavior: running ? 'auto' : 'smooth', block: 'end' })
   }, [messages, pendingInteraction, running])
 
-  const applyAgentResponse = (response: AgentRunResponse, beforeDocument: DocumentModel) => {
+  const applyAgentResponse = (response: AgentRunResponse, beforeDocument: DocumentModel, messageId: string) => {
     onResponse(response, beforeDocument)
     setPendingInteraction(response.interaction)
     setSelectedAnswers([])
-    setMessages((current) => [...current, {
+    setMessages((current) => current.map((message) => message.id === messageId ? {
+      ...message,
       content: response.assistantMessage,
-      id: createBlockId('message'),
       response,
-      role: 'assistant',
-    }])
+      streaming: false,
+      toolCalls: response.toolCalls,
+    } : message))
   }
 
-  const appendFailure = (error: unknown) => {
+  const appendFailure = (error: unknown, messageId: string) => {
     const detail = error instanceof Error ? error.message : '未知错误'
-    setMessages((current) => [...current, {
-      content: `智能体执行失败：${detail}`,
-      id: createBlockId('message'),
-      role: 'system',
-    }])
+    setMessages((current) => [
+      ...current.map((message) => message.id === messageId ? { ...message, streaming: false } : message),
+      { content: `智能体执行失败：${detail}`, id: createBlockId('message'), role: 'system' },
+    ])
+  }
+
+  const appendTurn = (userContent: string) => {
+    const messageId = createBlockId('message')
+    setHasStreamingContent(false)
+    setMessages((current) => [
+      ...current,
+      { content: userContent, id: createBlockId('message'), role: 'user' },
+      { content: '', id: messageId, role: 'assistant', streaming: true, toolCalls: [] },
+    ])
+    return messageId
+  }
+
+  const handleStreamEvent = (messageId: string, event: AgentStreamEvent) => {
+    if (event.type === 'text_delta') {
+      if (event.delta) setHasStreamingContent(true)
+      setMessages((current) => current.map((message) => message.id === messageId
+        ? { ...message, content: message.content + event.delta }
+        : message))
+      return
+    }
+    if (event.type === 'message_reset') {
+      setHasStreamingContent(false)
+      setMessages((current) => current.map((message) => message.id === messageId
+        ? { ...message, content: '' }
+        : message))
+      return
+    }
+    setMessages((current) => current.map((message) => message.id === messageId
+      ? { ...message, toolCalls: [...(message.toolCalls || []), event.toolCall] }
+      : message))
   }
 
   const runAgent = async (message: string) => {
     if (!message.trim() || running) return
     const document = getDocument()
+    const messageId = appendTurn(message.trim())
     setRunning(true)
-    setMessages((current) => [...current, { content: message.trim(), id: createBlockId('message'), role: 'user' }])
     try {
-      applyAgentResponse(await bridge.run({ document, message: message.trim(), sessionId: document.id }), document)
+      const response = await bridge.runStream(
+        { document, message: message.trim(), sessionId: document.id },
+        (event) => handleStreamEvent(messageId, event),
+      )
+      applyAgentResponse(response, document, messageId)
     } catch (error) {
-      appendFailure(error)
+      appendFailure(error, messageId)
     } finally {
       setRunning(false)
+      setHasStreamingContent(false)
     }
   }
 
   const answerAgent = async (answer: string) => {
     if (!answer.trim() || running || !bridge.respond) return
     const document = getDocument()
+    const messageId = appendTurn(answer.trim())
     setRunning(true)
-    setMessages((current) => [...current, { content: answer.trim(), id: createBlockId('message'), role: 'user' }])
     try {
-      applyAgentResponse(await bridge.respond({ answer: answer.trim(), document, sessionId: document.id }), document)
+      const response = await bridge.respondStream(
+        { answer: answer.trim(), document, sessionId: document.id },
+        (event) => handleStreamEvent(messageId, event),
+      )
+      applyAgentResponse(response, document, messageId)
     } catch (error) {
-      appendFailure(error)
+      appendFailure(error, messageId)
     } finally {
       setRunning(false)
+      setHasStreamingContent(false)
     }
   }
 
   const confirmAgent = async (approved: boolean) => {
     if (running || !bridge.respond) return
     const document = getDocument()
+    const userContent = approved ? '确认执行' : '取消操作'
+    const messageId = appendTurn(userContent)
     setRunning(true)
-    setMessages((current) => [...current, {
-      content: approved ? '确认执行' : '取消操作',
-      id: createBlockId('message'),
-      role: 'user',
-    }])
     try {
-      applyAgentResponse(await bridge.respond({ approved, document, sessionId: document.id }), document)
+      const response = await bridge.respondStream(
+        { approved, document, sessionId: document.id },
+        (event) => handleStreamEvent(messageId, event),
+      )
+      applyAgentResponse(response, document, messageId)
     } catch (error) {
-      appendFailure(error)
+      appendFailure(error, messageId)
     } finally {
       setRunning(false)
+      setHasStreamingContent(false)
     }
   }
 
@@ -128,7 +176,7 @@ export function AgentChatPanel({ getDocument, onClose, onResponse }: AgentChatPa
       </header>
       <div className="chat-thread">
         {messages.map((message) => <ChatMessageView item={message} key={message.id} />)}
-        {running && <div className="typing-indicator"><LoaderCircle size={15} /><span>正在处理</span></div>}
+        {running && !hasStreamingContent && <div className="typing-indicator"><LoaderCircle size={15} /><span>正在处理</span></div>}
         {pendingInteraction && !running && <InteractionControls
           interaction={pendingInteraction}
           selectedAnswers={selectedAnswers}
@@ -160,10 +208,12 @@ export function AgentChatPanel({ getDocument, onClose, onResponse }: AgentChatPa
 }
 
 function ChatMessageView({ item }: { item: ChatMessage }) {
+  const toolCalls = item.response?.toolCalls || item.toolCalls || []
+  if (!item.content && !toolCalls.length) return null
   return (
     <article className={`chat-message ${item.role}`}>
-      <div className="message-bubble"><Markdown remarkPlugins={[remarkGfm]}>{item.content}</Markdown></div>
-      {item.response && item.response.toolCalls.length > 0 && <div className="tool-call-chips"><Wrench size={12} />{item.response.toolCalls.map((call, index) => <span key={`${call.name}-${index}`}>{call.name}</span>)}</div>}
+      {item.content && <div className={`message-bubble${item.streaming ? ' is-streaming' : ''}`}><Markdown remarkPlugins={[remarkGfm]}>{item.content}</Markdown></div>}
+      {toolCalls.length > 0 && <div className="tool-call-chips"><Wrench size={12} />{toolCalls.map((call, index) => <span key={`${call.name}-${index}`}>{call.name}</span>)}</div>}
     </article>
   )
 }

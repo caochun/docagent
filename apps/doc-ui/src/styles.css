@@ -160,6 +160,21 @@ body {
   margin-bottom: 0;
 }
 
+.message-bubble.is-streaming > :last-child {
+  display: inline;
+}
+
+.message-bubble.is-streaming::after {
+  content: '';
+  width: 2px;
+  height: 1em;
+  display: inline-block;
+  margin-left: 3px;
+  vertical-align: -0.12em;
+  background: currentColor;
+  animation: stream-caret 0.8s steps(1) infinite;
+}
+
 .message-bubble p {
   margin: 0 0 8px;
 }
@@ -245,6 +260,10 @@ body {
 
 @keyframes spin {
   to { transform: rotate(360deg); }
+}
+
+@keyframes stream-caret {
+  50% { opacity: 0; }
 }
 
 .interaction-controls {
