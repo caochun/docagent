@@ -9,6 +9,8 @@
   ],
   "scripts": {
     "dev": "npm run dev -w @docagent/doc-ui",
+    "dev:agent": "PYTHONPATH=submodules/oag-agent .venv/bin/python services/oag_http_server.py",
+    "setup:agent": "python3 -m venv .venv && .venv/bin/pip install -r requirements-agent.txt",
     "build": "npm run build -w @docagent/doc-tools && npm run build -w @docagent/doc-agent-bridge && npm run build -w @docagent/doc-ui",
     "lint": "npm run lint -w @docagent/doc-tools && npm run lint -w @docagent/doc-agent-bridge && npm run lint -w @docagent/doc-ui",
     "typecheck": "npm run typecheck -w @docagent/doc-tools && npm run typecheck -w @docagent/doc-agent-bridge && npm run typecheck -w @docagent/doc-ui"

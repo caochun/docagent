@@ -28,8 +28,18 @@ services/oag-doc-domain/     # OAG ontology/functions 文档领域定义
 
 ```bash
 npm install
+npm run setup:agent
+```
+
+分别启动 OAG 服务和文档 UI：
+
+```bash
+npm run dev:agent
 npm run dev
 ```
+
+打开 `http://127.0.0.1:5180/`。前端将用户需求和当前文档发送到本地 OAG 服务，
+OAG 使用配置的 LLM 选择并调用文档工具，前端再执行返回的结构化命令。
 
 ## 检查
 
@@ -49,13 +59,13 @@ LLM_MODEL=deepseek-v4-flash
 LLM_DISABLE_REASONING=true
 ```
 
-运行 OAG 文档智能体示例：
+也可以直接在终端运行 OAG 文档智能体示例：
 
 ```bash
 set -a
 source .env
 set +a
-PYTHONPATH=submodules/oag-agent python services/run_oag_doc_agent.py "生成一份项目方案"
+PYTHONPATH=submodules/oag-agent .venv/bin/python services/run_oag_doc_agent.py "生成一份项目方案"
 ```
 
 ## 设计原则

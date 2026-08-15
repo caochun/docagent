@@ -21,7 +21,15 @@ export type AgentRunResponse = {
   assistantMessage: string
   document: DocumentModel
   results: DocumentPatchResult[]
+  source: 'local' | 'oag'
   toolCalls: AgentToolCall[]
+}
+
+type OagAgentRunPayload = {
+  assistantMessage?: string
+  commands?: unknown[]
+  error?: string
+  toolCalls?: unknown[]
 }
 
 export interface DocumentAgentBridge {
@@ -36,6 +44,7 @@ export class LocalPlanningAgentBridge implements DocumentAgentBridge {
       assistantMessage: buildAssistantMessage(commands, results),
       document,
       results,
+      source: 'local',
       toolCalls: commands.map((command) => ({ name: command.name, args: command.args as Record<string, unknown> })),
     }
   }
@@ -54,8 +63,60 @@ export class OagHttpAgentBridge implements DocumentAgentBridge {
       headers: { 'Content-Type': 'application/json' },
       method: 'POST',
     })
-    if (!response.ok) throw new Error(`OAG bridge request failed: ${response.status}`)
-    return await response.json() as AgentRunResponse
+    const payload = await parseOagResponse(response)
+    if (!response.ok) {
+      throw new Error(payload.error || `OAG bridge request failed: ${response.status}`)
+    }
+
+    const commands = (payload.commands || []).filter(isDocCommand)
+    const { document, results } = applyDocCommands(request.document, commands)
+    const toolCalls = (payload.toolCalls || []).filter(isAgentToolCall)
+
+    return {
+      assistantMessage: payload.assistantMessage || buildAssistantMessage(commands, results),
+      document,
+      results,
+      source: 'oag',
+      toolCalls: toolCalls.length
+        ? toolCalls
+        : commands.map((command) => ({ name: command.name, args: command.args as Record<string, unknown> })),
+    }
+  }
+}
+
+const DOC_COMMAND_NAMES = new Set<DocCommand['name']>([
+  'doc_set_title',
+  'doc_replace_document',
+  'doc_insert_block',
+  'doc_update_block',
+  'doc_delete_block',
+  'doc_move_block',
+  'doc_apply_style',
+  'doc_insert_table',
+  'doc_add_comment',
+  'doc_search_document',
+  'doc_get_document_state',
+])
+
+function isDocCommand(value: unknown): value is DocCommand {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as { args?: unknown; name?: unknown }
+  return typeof candidate.name === 'string'
+    && DOC_COMMAND_NAMES.has(candidate.name as DocCommand['name'])
+    && !!candidate.args
+    && typeof candidate.args === 'object'
+    && !Array.isArray(candidate.args)
+}
+
+function isAgentToolCall(value: unknown): value is AgentToolCall {
+  return isDocCommand(value)
+}
+
+async function parseOagResponse(response: Response): Promise<OagAgentRunPayload> {
+  try {
+    return await response.json() as OagAgentRunPayload
+  } catch {
+    throw new Error(`OAG bridge returned an invalid response (${response.status})`)
   }
 }
 

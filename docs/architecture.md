@@ -1,19 +1,22 @@
 # DocAgent Architecture
 
-## Current Milestone
+## Runtime Flow
 
 This repository starts with a local host application and a shared document tool layer.
 
 ```text
 User prompt
-  -> DocumentAgentBridge
+  -> OagHttpAgentBridge
+  -> local OAG HTTP service
+  -> OAG Agent + configured LLM
+  -> doc_* tool calls / presentation.command
   -> DocCommand[]
   -> @docagent/doc-tools executor
   -> DocumentModel update
   -> UI render
 ```
 
-The local bridge is deterministic and exists to validate product mechanics. The OAG bridge is the replacement point for model-driven planning.
+`LocalPlanningAgentBridge` remains available for isolated development and tests, but the product UI uses the OAG bridge.
 
 ## Source Boundaries
 

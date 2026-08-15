@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import {
-  LocalPlanningAgentBridge,
+  OagHttpAgentBridge,
   type AgentRunResponse,
 } from '@docagent/doc-agent-bridge'
 import {
@@ -50,7 +50,10 @@ function loadDocument() {
 }
 
 function App() {
-  const bridge = useMemo(() => new LocalPlanningAgentBridge(), [])
+  const bridge = useMemo(() => new OagHttpAgentBridge(
+    import.meta.env.VITE_OAG_AGENT_URL || 'http://127.0.0.1:5181/api/agent/run',
+    'doc-ui',
+  ), [])
   const [document, setDocument] = useState(loadDocument)
   const [logs, setLogs] = useState<LogItem[]>([{ id: 'hello', role: 'system', message: '文档工具总线已就绪。输入需求后，智能体会通过结构化工具修改文档。' }])
   const [prompt, setPrompt] = useState('生成一份新品发布会执行方案')
@@ -77,11 +80,18 @@ function App() {
     const message = prompt.trim()
     setLogs((current) => [{ id: createBlockId('log'), role: 'user', message }, ...current])
     try {
-      const response = await bridge.run({ document, message, sessionId: 'local' })
+      const response = await bridge.run({ document, message, sessionId: document.id })
       persist(response.document)
       setLogs((current) => [{ id: createBlockId('log'), role: 'agent', message: response.assistantMessage, response }, ...current])
       const focused = response.results.find((result) => result.presentation?.focusBlockId)?.presentation?.focusBlockId
       if (typeof focused === 'string') setSelectedBlockId(focused)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '未知错误'
+      setLogs((current) => [{
+        id: createBlockId('log'),
+        role: 'system',
+        message: `智能体执行失败：${detail}`,
+      }, ...current])
     } finally {
       setRunning(false)
     }
@@ -136,7 +146,12 @@ function App() {
         <aside className="agent-panel">
           <section className="agent-card prompt-card">
             <h2><Bot size={18} /> 用户需求</h2>
-            <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder="例如：帮我生成一份项目方案，并加入执行表" />
+            <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                event.preventDefault()
+                void runAgent()
+              }
+            }} placeholder="例如：帮我生成一份项目方案，并加入执行表" />
             <button type="button" disabled={running} onClick={runAgent}><Send size={16} /> {running ? '执行中' : '让智能体调用工具'}</button>
           </section>
           <section className="agent-card">
@@ -186,7 +201,7 @@ function LogItemView({ item }: { item: LogItem }) {
   return (
     <article className={`log-item ${item.role}`}>
       <p>{item.message}</p>
-      {item.response && <div className="tool-call-chips">{item.response.toolCalls.map((call, index) => <span key={`${call.name}-${index}`}>{call.name}</span>)}</div>}
+      {item.response && <div className="tool-call-chips"><span>{item.response.source === 'oag' ? 'OAG agent' : 'Local planner'}</span>{item.response.toolCalls.map((call, index) => <span key={`${call.name}-${index}`}>{call.name}</span>)}</div>}
     </article>
   )
 }

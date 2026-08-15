@@ -1,5 +1,6 @@
 name: DocAgent
 description: 智能体增强文档编辑领域。智能体必须通过结构化文档工具读取、生成、修改和批注文档。
+excluded_tools: [inspect, query, count, describe, mutate, search, ask_user, read_tool_result, summarize_progress, dispatch_workers]
 
 objects:
   Document:
@@ -90,9 +91,9 @@ functions:
       title:
         type: str
         description: 新文档标题
-      brief:
+      content_markdown:
         type: str
-        description: 用户需求摘要，用于生成结构化初稿
+        description: 完整文档 Markdown。必须直接写出满足用户需求的正文，可使用 1-3 级标题、段落、引用、列表和 Markdown 表格
 
   doc_insert_block:
     summary: 插入内容块
@@ -172,12 +173,39 @@ functions:
         type: str
         description: 搜索词
 
+presentation_tools:
+  doc_set_title:
+    summary: 在编辑器中执行标题更新命令
+    side_effect_scope: frontend_editor
+  doc_replace_document:
+    summary: 在编辑器中执行全文替换命令
+    side_effect_scope: frontend_editor
+  doc_insert_block:
+    summary: 在编辑器中执行内容块插入命令
+    side_effect_scope: frontend_editor
+  doc_update_block:
+    summary: 在编辑器中执行内容块更新命令
+    side_effect_scope: frontend_editor
+  doc_delete_block:
+    summary: 在编辑器中执行内容块删除命令
+    side_effect_scope: frontend_editor
+  doc_insert_table:
+    summary: 在编辑器中执行表格插入命令
+    side_effect_scope: frontend_editor
+  doc_add_comment:
+    summary: 在编辑器中执行批注命令
+    side_effect_scope: frontend_editor
+  doc_search_document:
+    summary: 在编辑器中执行文档搜索命令
+    side_effect_scope: frontend_editor
+
 interaction_policies:
   user_chat:
     include_in_system_prompt: true
     instructions:
       - 你是文档协作智能体，必须优先使用文档工具获取和修改文档。
       - 不要声称已经修改文档，除非已经调用相应 doc_* 工具。
+      - 用户要求生成或重写文档时，由你撰写完整 Markdown 正文并通过 doc_replace_document 提交，不要只生成提纲或占位文字。
       - 删除、全文替换、大规模移动属于高风险操作，应先向用户说明影响范围。
       - 返回内容时说明已调用的工具和下一步建议。
     intents:

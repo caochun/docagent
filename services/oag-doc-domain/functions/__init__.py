@@ -8,7 +8,8 @@ against the live document model.
 from __future__ import annotations
 
 import json
-import time
+import re
+import uuid
 
 
 class EmptyResolver:
@@ -23,7 +24,7 @@ class EmptyResolver:
 
 
 def _block_id(prefix: str) -> str:
-    return f"{prefix}-{int(time.time() * 1000)}"
+    return f"{prefix}-{uuid.uuid4().hex[:10]}"
 
 
 def _payload(message: str, command: dict | None = None, extra: dict | None = None):
@@ -39,6 +40,85 @@ def _command(name: str, args: dict):
     return {"name": name, "args": args}
 
 
+def _table_cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _is_table_separator(line: str) -> bool:
+    cells = _table_cells(line)
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells)
+
+
+def _markdown_blocks(markdown: str) -> list[dict]:
+    """Convert the small Markdown subset supported by DocumentModel."""
+    lines = markdown.replace("\r\n", "\n").split("\n")
+    blocks: list[dict] = []
+    index = 0
+
+    while index < len(lines):
+        line = lines[index].strip()
+        if not line:
+            index += 1
+            continue
+
+        heading = re.match(r"^(#{1,3})\s+(.+)$", line)
+        if heading:
+            blocks.append({
+                "id": _block_id("heading"),
+                "type": "heading",
+                "level": len(heading.group(1)),
+                "text": heading.group(2).strip(),
+            })
+            index += 1
+            continue
+
+        if line.startswith("|") and index + 1 < len(lines) and _is_table_separator(lines[index + 1]):
+            header = _table_cells(line)
+            rows = []
+            index += 2
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                row = _table_cells(lines[index])
+                rows.append((row + [""] * len(header))[:len(header)])
+                index += 1
+            blocks.append({"id": _block_id("table"), "type": "table", "header": header, "rows": rows})
+            continue
+
+        list_match = re.match(r"^[-*]\s+(?:\[([ xX])\]\s+)?(.+)$", line)
+        ordered_match = re.match(r"^\d+[.)]\s+(.+)$", line)
+        if list_match or ordered_match:
+            kind = "ordered" if ordered_match else ("task" if list_match and list_match.group(1) is not None else "bullet")
+            items = []
+            while index < len(lines):
+                current = lines[index].strip()
+                match = re.match(r"^\d+[.)]\s+(.+)$", current) if kind == "ordered" else re.match(r"^[-*]\s+(?:\[[ xX]\]\s+)?(.+)$", current)
+                if not match:
+                    break
+                items.append(match.group(1).strip())
+                index += 1
+            blocks.append({"id": _block_id("list"), "type": "list", "kind": kind, "items": items})
+            continue
+
+        if line.startswith(">"):
+            quote_lines = []
+            while index < len(lines) and lines[index].strip().startswith(">"):
+                quote_lines.append(lines[index].strip()[1:].strip())
+                index += 1
+            blocks.append({"id": _block_id("quote"), "type": "quote", "text": "\n".join(quote_lines)})
+            continue
+
+        paragraph_lines = [line]
+        index += 1
+        while index < len(lines) and lines[index].strip():
+            candidate = lines[index].strip()
+            if re.match(r"^(#{1,3})\s+|^[-*]\s+|^\d+[.)]\s+|^>|^\|", candidate):
+                break
+            paragraph_lines.append(candidate)
+            index += 1
+        blocks.append({"id": _block_id("paragraph"), "type": "paragraph", "text": " ".join(paragraph_lines)})
+
+    return blocks
+
+
 def register(registry, repository, ontology):
     registry.register_resolver("document_state", EmptyResolver())
     registry.register_resolver("document_blocks", EmptyResolver())
@@ -50,15 +130,10 @@ def register(registry, repository, ontology):
     def doc_set_title(title: str):
         return _payload("标题更新工具已生成", _command("doc_set_title", {"title": title}))
 
-    def doc_replace_document(title: str = "智能文档初稿", brief: str = ""):
-        blocks = [
-            {"id": _block_id("heading"), "type": "heading", "level": 1, "text": title},
-            {"id": _block_id("paragraph"), "type": "paragraph", "text": f"本文档根据需求生成：{brief or title}"},
-            {"id": _block_id("heading"), "type": "heading", "level": 2, "text": "目标"},
-            {"id": _block_id("paragraph"), "type": "paragraph", "text": "明确目标读者、核心问题和交付标准。"},
-            {"id": _block_id("heading"), "type": "heading", "level": 2, "text": "执行计划"},
-            {"id": _block_id("list"), "type": "list", "kind": "bullet", "items": ["梳理背景", "形成方案", "确认下一步"]},
-        ]
+    def doc_replace_document(title: str, content_markdown: str):
+        blocks = _markdown_blocks(content_markdown)
+        if not blocks:
+            blocks = [{"id": _block_id("heading"), "type": "heading", "level": 1, "text": title}]
         return _payload("全文替换工具已生成", _command("doc_replace_document", {"title": title, "blocks": blocks}))
 
     def doc_insert_block(block_type: str, text: str, after_block_id: str = ""):
