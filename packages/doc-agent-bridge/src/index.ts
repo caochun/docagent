@@ -1,0 +1,141 @@
+import {
+  applyDocCommands,
+  createBlockId,
+  type DocCommand,
+  type DocumentModel,
+  type DocumentPatchResult,
+} from '@docagent/doc-tools'
+
+export type AgentToolCall = {
+  args: Record<string, unknown>
+  name: DocCommand['name']
+}
+
+export type AgentRunRequest = {
+  document: DocumentModel
+  message: string
+  sessionId?: string
+}
+
+export type AgentRunResponse = {
+  assistantMessage: string
+  document: DocumentModel
+  results: DocumentPatchResult[]
+  toolCalls: AgentToolCall[]
+}
+
+export interface DocumentAgentBridge {
+  run(request: AgentRunRequest): Promise<AgentRunResponse>
+}
+
+export class LocalPlanningAgentBridge implements DocumentAgentBridge {
+  async run(request: AgentRunRequest): Promise<AgentRunResponse> {
+    const commands = planCommandsFromPrompt(request.message, request.document)
+    const { document, results } = applyDocCommands(request.document, commands)
+    return {
+      assistantMessage: buildAssistantMessage(commands, results),
+      document,
+      results,
+      toolCalls: commands.map((command) => ({ name: command.name, args: command.args as Record<string, unknown> })),
+    }
+  }
+}
+
+export class OagHttpAgentBridge implements DocumentAgentBridge {
+  constructor(private endpoint: string, private sessionId = 'default') {}
+
+  async run(request: AgentRunRequest): Promise<AgentRunResponse> {
+    const response = await fetch(this.endpoint, {
+      body: JSON.stringify({
+        document: request.document,
+        message: request.message,
+        session_id: request.sessionId || this.sessionId,
+      }),
+      headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+    })
+    if (!response.ok) throw new Error(`OAG bridge request failed: ${response.status}`)
+    return await response.json() as AgentRunResponse
+  }
+}
+
+export function planCommandsFromPrompt(prompt: string, document: DocumentModel): DocCommand[] {
+  const normalized = prompt.trim()
+  if (!normalized) return [{ name: 'doc_get_document_state', args: {} }]
+
+  const wantsDraft = /生成|起草|写一份|创建|制作/i.test(normalized)
+  const wantsTable = /表格|计划表|清单|排期/i.test(normalized)
+
+  if (wantsDraft && wantsTable) {
+    const draft = createDraftDocumentCommands(normalized)
+    const replace = draft[0]
+    const afterBlockId = replace.name === 'doc_replace_document' ? replace.args.blocks.at(-1)?.id : undefined
+    return [
+      ...draft,
+      { name: 'doc_insert_table', args: { afterBlockId, columns: 4, rows: 4, title: extractTitle(normalized, '执行清单') } },
+    ]
+  }
+
+  if (/搜索|查找|find/i.test(normalized)) {
+    const query = normalized.replace(/搜索|查找|find/gi, '').trim() || normalized
+    return [{ name: 'doc_search_document', args: { query } }]
+  }
+
+  if (/批注|评论|comment/i.test(normalized)) {
+    const target = document.blocks[1] || document.blocks[0]
+    return target ? [{ name: 'doc_add_comment', args: { blockId: target.id, text: normalized } }] : []
+  }
+
+  if (wantsTable) {
+    return [{ name: 'doc_insert_table', args: { columns: 4, rows: 4, title: extractTitle(normalized, '执行清单') } }]
+  }
+
+  if (/润色|正式|改写|优化/i.test(normalized)) {
+    const paragraph = document.blocks.find((block) => block.type === 'paragraph')
+    if (!paragraph) return [{ name: 'doc_get_document_state', args: {} }]
+    return [{
+      name: 'doc_update_block',
+      args: {
+        blockId: paragraph.id,
+        patch: { text: `${paragraph.text.replace(/。?$/, '。')}表达已调整为更正式、清晰、适合协作文档的语气。` },
+      },
+    }]
+  }
+
+  return createDraftDocumentCommands(normalized)
+}
+
+export function createDraftDocumentCommands(prompt: string): DocCommand[] {
+  const title = extractTitle(prompt, '智能文档初稿')
+  return [{
+    name: 'doc_replace_document',
+    args: {
+      title,
+      blocks: [
+        { id: createBlockId('heading'), type: 'heading', level: 1, text: title, style: { align: 'center', fontSize: 32, bold: true } },
+        { id: createBlockId('paragraph'), type: 'paragraph', text: `本文档根据用户需求“${prompt}”生成，后续可继续由智能体扩写、改写或排版。` },
+        { id: createBlockId('heading'), type: 'heading', level: 2, text: '目标' },
+        { id: createBlockId('paragraph'), type: 'paragraph', text: '明确文档要解决的问题、目标读者和最终交付标准。' },
+        { id: createBlockId('heading'), type: 'heading', level: 2, text: '核心内容' },
+        { id: createBlockId('list'), type: 'list', kind: 'bullet', items: ['梳理背景与关键事实', '形成可执行的结构化方案', '补充风险、时间计划和责任分工'] },
+        { id: createBlockId('heading'), type: 'heading', level: 2, text: '下一步' },
+        { id: createBlockId('paragraph'), type: 'paragraph', text: '请审阅大纲，并指出需要补充、删除或改写的部分。' },
+      ],
+    },
+  }]
+}
+
+function extractTitle(prompt: string, fallback: string) {
+  const cleaned = prompt
+    .replace(/^(帮我|请|生成|写一份|创建|起草|制作)/, '')
+    .replace(/[。.!！?？].*$/, '')
+    .trim()
+  return (cleaned || fallback).slice(0, 36)
+}
+
+function buildAssistantMessage(commands: DocCommand[], results: DocumentPatchResult[]) {
+  if (!commands.length) return '没有生成可执行的文档操作。'
+  const changed = results.filter((result) => result.changed).length
+  const readOnly = results.length - changed
+  return `已调用 ${commands.length} 个文档工具，完成 ${changed} 个写操作${readOnly ? `、${readOnly} 个只读操作` : ''}。`
+}

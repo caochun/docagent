@@ -1,0 +1,20 @@
+{
+  "name": "@docagent/doc-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5180",
+    "build": "tsc -b && vite build",
+    "lint": "oxlint src",
+    "typecheck": "tsc -b --noEmit"
+  },
+  "dependencies": {
+    "@docagent/doc-agent-bridge": "file:../../packages/doc-agent-bridge",
+    "@docagent/doc-tools": "file:../../packages/doc-tools",
+    "lucide-react": "^1.31.0",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {}
+}

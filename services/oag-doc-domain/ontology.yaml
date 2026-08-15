@@ -1,0 +1,192 @@
+name: DocAgent
+description: 智能体增强文档编辑领域。智能体必须通过结构化文档工具读取、生成、修改和批注文档。
+
+objects:
+  Document:
+    display_name: 文档
+    summary: 当前编辑的文档元数据
+    mutability: mutable
+    source:
+      type: resolver
+      resolver: document_state
+      id_field: id
+    properties:
+      id:
+        type: str
+        required: true
+        description: 文档 ID
+      title:
+        type: str
+        description: 文档标题
+      updatedAt:
+        type: str
+        description: 更新时间
+
+  Block:
+    display_name: 文档块
+    summary: 标题、段落、列表、引用或表格等结构化内容块
+    mutability: mutable
+    source:
+      type: resolver
+      resolver: document_blocks
+      id_field: id
+    properties:
+      id:
+        type: str
+        required: true
+        description: 块 ID
+      type:
+        type: str
+        description: heading / paragraph / list / quote / table
+      text:
+        type: str
+        description: 块文本内容
+
+  Comment:
+    display_name: 批注
+    summary: 文档块上的协作批注
+    mutability: mutable
+    source:
+      type: resolver
+      resolver: document_comments
+      id_field: id
+    properties:
+      id:
+        type: str
+        required: true
+        description: 批注 ID
+      blockId:
+        type: str
+        description: 批注对应的块 ID
+      text:
+        type: str
+        description: 批注内容
+
+functions:
+  doc_get_document_state:
+    summary: 读取当前文档结构
+    function_type: get
+    involves_objects: [Document, Block, Comment]
+    params: {}
+
+  doc_set_title:
+    summary: 设置文档标题
+    function_type: business
+    writes_to: [Document]
+    involves_objects: [Document]
+    usage_prompt: 设置标题属于轻量写操作，可直接执行；如果会覆盖用户明确指定的标题，先说明原因。
+    params:
+      title:
+        type: str
+        description: 新标题
+
+  doc_replace_document:
+    summary: 整体替换文档内容
+    function_type: business
+    writes_to: [Document, Block]
+    involves_objects: [Document, Block]
+    usage_prompt: 仅在用户要求生成新文档、重写全文或明确同意覆盖正文时调用。
+    params:
+      title:
+        type: str
+        description: 新文档标题
+      brief:
+        type: str
+        description: 用户需求摘要，用于生成结构化初稿
+
+  doc_insert_block:
+    summary: 插入内容块
+    function_type: business
+    writes_to: [Block]
+    involves_objects: [Block]
+    params:
+      block_type:
+        type: str
+        description: heading / paragraph / quote
+      text:
+        type: str
+        description: 块内容
+      after_block_id:
+        type: str
+        description: 插入到哪个块之后，可为空
+
+  doc_update_block:
+    summary: 更新内容块
+    function_type: business
+    writes_to: [Block]
+    involves_objects: [Block]
+    params:
+      block_id:
+        type: str
+        description: 块 ID
+      text:
+        type: str
+        description: 新文本
+
+  doc_delete_block:
+    summary: 删除内容块
+    function_type: business
+    writes_to: [Block]
+    involves_objects: [Block]
+    usage_prompt: 删除正文或章节前必须清楚说明会删除哪一块，并等待用户确认。
+    params:
+      block_id:
+        type: str
+        description: 块 ID
+
+  doc_insert_table:
+    summary: 插入表格
+    function_type: business
+    writes_to: [Block]
+    involves_objects: [Block]
+    params:
+      columns:
+        type: int
+        description: 列数
+      rows:
+        type: int
+        description: 行数
+      title:
+        type: str
+        description: 表格标题
+
+  doc_add_comment:
+    summary: 添加批注
+    function_type: business
+    writes_to: [Comment]
+    involves_objects: [Comment, Block]
+    params:
+      block_id:
+        type: str
+        description: 块 ID
+      text:
+        type: str
+        description: 批注内容
+
+  doc_search_document:
+    summary: 搜索文档内容
+    function_type: get
+    involves_objects: [Document, Block]
+    params:
+      query:
+        type: str
+        description: 搜索词
+
+interaction_policies:
+  user_chat:
+    include_in_system_prompt: true
+    instructions:
+      - 你是文档协作智能体，必须优先使用文档工具获取和修改文档。
+      - 不要声称已经修改文档，除非已经调用相应 doc_* 工具。
+      - 删除、全文替换、大规模移动属于高风险操作，应先向用户说明影响范围。
+      - 返回内容时说明已调用的工具和下一步建议。
+    intents:
+      draft:
+        keywords: [生成, 起草, 写一份, 创建]
+        tools: [doc_replace_document]
+      revise:
+        keywords: [改写, 润色, 优化, 正式]
+        tools: [doc_get_document_state, doc_update_block]
+      table:
+        keywords: [表格, 计划表, 清单, 排期]
+        tools: [doc_insert_table]

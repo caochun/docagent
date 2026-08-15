@@ -1,0 +1,46 @@
+# DocAgent
+
+DocAgent 是智能体增强文档工具的宿主项目。它把文档编辑能力建模为稳定工具，让智能体通过工具调用修改文档，而不是模拟 UI 点击。
+
+## 子模块
+
+```text
+submodules/qq-doc-clone   # QQ 文档复刻编辑器
+submodules/oag-agent      # OAG Python agent runtime
+```
+
+首次拉取后初始化子模块：
+
+```bash
+git submodule update --init --recursive
+```
+
+## 目录结构
+
+```text
+apps/doc-ui/                 # 上层智能文档 UI
+packages/doc-tools/          # 文档工具 schema、命令和执行器
+packages/doc-agent-bridge/   # agent 到文档工具的桥接层
+services/oag-doc-domain/     # OAG ontology/functions 文档领域定义
+```
+
+## 本地运行
+
+```bash
+npm install
+npm run dev
+```
+
+## 检查
+
+```bash
+npm run lint
+npm run build
+```
+
+## 设计原则
+
+- 文档能力先建模为结构化工具，再暴露给智能体。
+- 高风险写操作通过工具元数据标注，后续由 OAG confirmation flow 接管。
+- 前端只消费工具执行结果和 presentation payload，不解析模型自然语言。
+- `qq-doc-clone` 作为编辑器子模块保留，宿主项目通过 bridge/adapter 集成，不直接污染子模块代码。

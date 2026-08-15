@@ -1,0 +1,6 @@
+[submodule "submodules/qq-doc-clone"]
+	path = submodules/qq-doc-clone
+	url = git@github.com:caochun/qq-doc-clone.git
+[submodule "submodules/oag-agent"]
+	path = submodules/oag-agent
+	url = git@github.com:caochun/oag-agent.git
