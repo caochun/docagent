@@ -38,6 +38,26 @@ npm run lint
 npm run build
 ```
 
+## OAG LLM 配置
+
+真实密钥放在本地 `.env`，不要提交。Runner 会优先读取：
+
+```bash
+LLM_API_URL=https://api.deepseek.com
+LLM_API_KEY=your-api-key
+LLM_MODEL=deepseek-v4-flash
+LLM_DISABLE_REASONING=true
+```
+
+运行 OAG 文档智能体示例：
+
+```bash
+set -a
+source .env
+set +a
+PYTHONPATH=submodules/oag-agent python services/run_oag_doc_agent.py "生成一份项目方案"
+```
+
 ## 设计原则
 
 - 文档能力先建模为结构化工具，再暴露给智能体。
