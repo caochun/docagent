@@ -17,6 +17,8 @@ User prompt
 ```
 
 `LocalPlanningAgentBridge` remains available for isolated development and tests, but the product UI uses the OAG bridge.
+When OAG emits `question`, the UI answers through `/api/agent/respond`; the service
+calls `Agent.confirm_tool` and resumes the original query loop instead of creating a new turn.
 
 ## Source Boundaries
 

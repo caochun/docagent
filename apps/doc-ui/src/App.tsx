@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import {
   OagHttpAgentBridge,
+  type AgentInteraction,
   type AgentRunResponse,
 } from '@docagent/doc-agent-bridge'
 import {
-  DOC_TOOL_DEFINITIONS,
   applyDocCommand,
   createBlockId,
   createInitialDocument,
@@ -17,27 +19,33 @@ import {
 import {
   Bot,
   Braces,
-  CheckCircle2,
+  Check,
   FileText,
   Heading1,
   ListTree,
+  LoaderCircle,
   Plus,
   Search,
   Send,
   Sparkles,
   Table2,
   Trash2,
-  WandSparkles,
+  Wrench,
+  X,
 } from 'lucide-react'
 
 const STORAGE_KEY = 'docagent-document-v1'
 
-type LogItem = {
+type ChatMessage = {
+  content: string
   id: string
-  message: string
   response?: AgentRunResponse
-  role: 'agent' | 'system' | 'user'
+  role: 'assistant' | 'system' | 'user'
 }
+
+const INITIAL_MESSAGES: ChatMessage[] = [
+  { id: 'hello', role: 'assistant', content: '你好，需要我处理什么？' },
+]
 
 function loadDocument() {
   try {
@@ -55,13 +63,20 @@ function App() {
     'doc-ui',
   ), [])
   const [document, setDocument] = useState(loadDocument)
-  const [logs, setLogs] = useState<LogItem[]>([{ id: 'hello', role: 'system', message: '文档工具总线已就绪。输入需求后，智能体会通过结构化工具修改文档。' }])
-  const [prompt, setPrompt] = useState('生成一份新品发布会执行方案')
+  const [messages, setMessages] = useState<ChatMessage[]>(INITIAL_MESSAGES)
+  const [pendingInteraction, setPendingInteraction] = useState<AgentInteraction>()
+  const [prompt, setPrompt] = useState('')
   const [running, setRunning] = useState(false)
+  const [selectedAnswers, setSelectedAnswers] = useState<string[]>([])
   const [selectedBlockId, setSelectedBlockId] = useState(document.blocks[0]?.id || '')
+  const chatEndRef = useRef<HTMLDivElement>(null)
 
   const outline = getDocumentOutline(document)
   const selectedBlock = document.blocks.find((block) => block.id === selectedBlockId)
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [messages, pendingInteraction, running])
 
   const persist = (next: DocumentModel) => {
     setDocument(next)
@@ -71,30 +86,80 @@ function App() {
   const executeCommand = (command: DocCommand) => {
     const result = applyDocCommand(document, command)
     persist(result.document)
-    setLogs((current) => [{ id: createBlockId('log'), role: 'agent', message: result.message }, ...current])
   }
 
-  const runAgent = async () => {
-    if (!prompt.trim() || running) return
+  const applyAgentResponse = (response: AgentRunResponse) => {
+    persist(response.document)
+    setPendingInteraction(response.interaction)
+    setSelectedAnswers([])
+    setMessages((current) => [...current, {
+      content: response.assistantMessage,
+      id: createBlockId('message'),
+      response,
+      role: 'assistant',
+    }])
+    const focused = response.results.find((result) => result.presentation?.focusBlockId)?.presentation?.focusBlockId
+    if (typeof focused === 'string') setSelectedBlockId(focused)
+  }
+
+  const appendFailure = (error: unknown) => {
+    const detail = error instanceof Error ? error.message : '未知错误'
+    setMessages((current) => [...current, {
+      content: `智能体执行失败：${detail}`,
+      id: createBlockId('message'),
+      role: 'system',
+    }])
+  }
+
+  const runAgent = async (message: string) => {
+    if (!message.trim() || running) return
     setRunning(true)
-    const message = prompt.trim()
-    setLogs((current) => [{ id: createBlockId('log'), role: 'user', message }, ...current])
+    setMessages((current) => [...current, { content: message.trim(), id: createBlockId('message'), role: 'user' }])
     try {
-      const response = await bridge.run({ document, message, sessionId: document.id })
-      persist(response.document)
-      setLogs((current) => [{ id: createBlockId('log'), role: 'agent', message: response.assistantMessage, response }, ...current])
-      const focused = response.results.find((result) => result.presentation?.focusBlockId)?.presentation?.focusBlockId
-      if (typeof focused === 'string') setSelectedBlockId(focused)
+      applyAgentResponse(await bridge.run({ document, message: message.trim(), sessionId: document.id }))
     } catch (error) {
-      const detail = error instanceof Error ? error.message : '未知错误'
-      setLogs((current) => [{
-        id: createBlockId('log'),
-        role: 'system',
-        message: `智能体执行失败：${detail}`,
-      }, ...current])
+      appendFailure(error)
     } finally {
       setRunning(false)
     }
+  }
+
+  const answerAgent = async (answer: string) => {
+    if (!answer.trim() || running || !bridge.respond) return
+    setRunning(true)
+    setMessages((current) => [...current, { content: answer.trim(), id: createBlockId('message'), role: 'user' }])
+    try {
+      applyAgentResponse(await bridge.respond({ answer: answer.trim(), document, sessionId: document.id }))
+    } catch (error) {
+      appendFailure(error)
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const confirmAgent = async (approved: boolean) => {
+    if (running || !bridge.respond) return
+    setRunning(true)
+    setMessages((current) => [...current, {
+      content: approved ? '确认执行' : '取消操作',
+      id: createBlockId('message'),
+      role: 'user',
+    }])
+    try {
+      applyAgentResponse(await bridge.respond({ approved, document, sessionId: document.id }))
+    } catch (error) {
+      appendFailure(error)
+    } finally {
+      setRunning(false)
+    }
+  }
+
+  const submitChat = () => {
+    const message = prompt.trim()
+    if (!message || running || pendingInteraction?.type === 'confirmation') return
+    setPrompt('')
+    if (pendingInteraction?.type === 'ask_user') void answerAgent(message)
+    else void runAgent(message)
   }
 
   const updateBlockText = (block: DocBlock, text: string) => {
@@ -105,7 +170,9 @@ function App() {
     const next = createInitialDocument()
     persist(next)
     setSelectedBlockId(next.blocks[0]?.id || '')
-    setLogs((current) => [{ id: createBlockId('log'), role: 'system', message: '已重置为初始文档。' }, ...current])
+    setPendingInteraction(undefined)
+    setSelectedAnswers([])
+    setMessages((current) => [...current, { content: '文档已重置。', id: createBlockId('message'), role: 'system' }])
   }
 
   return (
@@ -144,27 +211,39 @@ function App() {
         </section>
 
         <aside className="agent-panel">
-          <section className="agent-card prompt-card">
-            <h2><Bot size={18} /> 用户需求</h2>
-            <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-                event.preventDefault()
-                void runAgent()
-              }
-            }} placeholder="例如：帮我生成一份项目方案，并加入执行表" />
-            <button type="button" disabled={running} onClick={runAgent}><Send size={16} /> {running ? '执行中' : '让智能体调用工具'}</button>
-          </section>
-          <section className="agent-card">
-            <h2><WandSparkles size={18} /> 工具调用记录</h2>
-            <div className="log-list">
-              {logs.map((log) => <LogItemView item={log} key={log.id} />)}
+          <section className="chat-panel">
+            <header className="chat-header">
+              <div className="chat-agent"><span className="chat-agent-icon"><Bot size={18} /></span><div><strong>文档智能体</strong><span><i className={running ? 'is-busy' : ''} />{running ? '正在处理' : pendingInteraction ? '等待回复' : '在线'}</span></div></div>
+            </header>
+            <div className="chat-thread">
+              {messages.map((message) => <ChatMessageView item={message} key={message.id} />)}
+              {running && <div className="typing-indicator"><LoaderCircle size={15} /><span>正在处理</span></div>}
+              {pendingInteraction && !running && <InteractionControls
+                interaction={pendingInteraction}
+                selectedAnswers={selectedAnswers}
+                onAnswer={(answer) => void answerAgent(answer)}
+                onConfirm={(approved) => void confirmAgent(approved)}
+                onToggleAnswer={(answer) => setSelectedAnswers((current) => current.includes(answer) ? current.filter((item) => item !== answer) : [...current, answer])}
+              />}
+              <div ref={chatEndRef} />
             </div>
-          </section>
-          <section className="agent-card tools-card">
-            <h2><CheckCircle2 size={18} /> 已建模工具</h2>
-            <div className="tool-list">
-              {DOC_TOOL_DEFINITIONS.map((tool) => <span key={tool.name}>{tool.name}</span>)}
-            </div>
+            <footer className="chat-composer">
+              <textarea
+                aria-label="输入消息"
+                disabled={running || pendingInteraction?.type === 'confirmation'}
+                placeholder={pendingInteraction?.type === 'ask_user' ? '回复智能体' : '输入消息'}
+                rows={2}
+                value={prompt}
+                onChange={(event) => setPrompt(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault()
+                    submitChat()
+                  }
+                }}
+              />
+              <button aria-label="发送" disabled={!prompt.trim() || running || pendingInteraction?.type === 'confirmation'} title="发送" type="button" onClick={submitChat}><Send size={17} /></button>
+            </footer>
           </section>
         </aside>
       </main>
@@ -197,12 +276,46 @@ function DocumentBlockView({ block, selected, onSelect, onTextChange }: {
   )
 }
 
-function LogItemView({ item }: { item: LogItem }) {
+function ChatMessageView({ item }: { item: ChatMessage }) {
   return (
-    <article className={`log-item ${item.role}`}>
-      <p>{item.message}</p>
-      {item.response && <div className="tool-call-chips"><span>{item.response.source === 'oag' ? 'OAG agent' : 'Local planner'}</span>{item.response.toolCalls.map((call, index) => <span key={`${call.name}-${index}`}>{call.name}</span>)}</div>}
+    <article className={`chat-message ${item.role}`}>
+      <div className="message-bubble"><Markdown remarkPlugins={[remarkGfm]}>{item.content}</Markdown></div>
+      {item.response && item.response.toolCalls.length > 0 && <div className="tool-call-chips"><Wrench size={12} />{item.response.toolCalls.map((call, index) => <span key={`${call.name}-${index}`}>{call.name}</span>)}</div>}
     </article>
+  )
+}
+
+function InteractionControls({ interaction, selectedAnswers, onAnswer, onConfirm, onToggleAnswer }: {
+  interaction: AgentInteraction
+  onAnswer: (answer: string) => void
+  onConfirm: (approved: boolean) => void
+  onToggleAnswer: (answer: string) => void
+  selectedAnswers: string[]
+}) {
+  if (interaction.type === 'confirmation') {
+    return (
+      <div className="interaction-controls confirmation-controls">
+        <button className="confirm-action" type="button" onClick={() => onConfirm(true)}><Check size={15} /> 确认执行</button>
+        <button type="button" onClick={() => onConfirm(false)}><X size={15} /> 取消</button>
+      </div>
+    )
+  }
+
+  if (!interaction.options.length) return null
+  return (
+    <div className="interaction-controls question-options">
+      {interaction.options.map((option, index) => {
+        const selected = selectedAnswers.includes(option.label)
+        return (
+          <button className={selected ? 'is-selected' : ''} key={`${option.label}-${index}`} type="button" onClick={() => interaction.multiSelect ? onToggleAnswer(option.label) : onAnswer(option.label)}>
+            <span>{option.label}</span>
+            {option.description && <small>{option.description}</small>}
+            {interaction.multiSelect && selected && <Check size={15} />}
+          </button>
+        )
+      })}
+      {interaction.multiSelect && <button className="submit-selection" disabled={!selectedAnswers.length} type="button" onClick={() => onAnswer(selectedAnswers.join('、'))}><Check size={15} /> 提交选择</button>}
+    </div>
   )
 }
 

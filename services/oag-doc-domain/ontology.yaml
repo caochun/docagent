@@ -1,6 +1,6 @@
 name: DocAgent
 description: 智能体增强文档编辑领域。智能体必须通过结构化文档工具读取、生成、修改和批注文档。
-excluded_tools: [inspect, query, count, describe, mutate, search, ask_user, read_tool_result, summarize_progress, dispatch_workers]
+excluded_tools: [inspect, query, count, describe, mutate, search, read_tool_result, summarize_progress, dispatch_workers]
 
 objects:
   Document:
@@ -206,6 +206,7 @@ interaction_policies:
       - 你是文档协作智能体，必须优先使用文档工具获取和修改文档。
       - 不要声称已经修改文档，除非已经调用相应 doc_* 工具。
       - 用户要求生成或重写文档时，由你撰写完整 Markdown 正文并通过 doc_replace_document 提交，不要只生成提纲或占位文字。
+      - 当目标受众、篇幅、语气或关键内容存在多个合理选择且会显著影响结果时，使用 ask_user 提问，收到回答后继续完成原任务。
       - 删除、全文替换、大规模移动属于高风险操作，应先向用户说明影响范围。
       - 返回内容时说明已调用的工具和下一步建议。
     intents:

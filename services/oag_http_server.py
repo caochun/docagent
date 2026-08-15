@@ -54,14 +54,55 @@ def _command_from_tool_result(event: dict) -> dict | None:
     return command if isinstance(command, dict) else None
 
 
-def run_agent_request(agent, message: str, document: dict, session_id: str) -> dict:
+def _commands_from_messages(messages: list[dict]) -> list[dict]:
+    commands = []
+    for message in messages:
+        if message.get("role") != "tool":
+            continue
+        try:
+            result = json.loads(message.get("content", ""))
+        except (json.JSONDecodeError, TypeError):
+            continue
+        presentation = result.get("presentation") if isinstance(result, dict) else None
+        command = presentation.get("command") if isinstance(presentation, dict) else None
+        if isinstance(command, dict):
+            commands.append(command)
+    return commands
+
+
+def _merge_commands(response: dict, commands: list[dict]) -> None:
+    existing = response.get("commands", [])
+    fingerprints = {
+        json.dumps(command, ensure_ascii=False, sort_keys=True)
+        for command in existing
+    }
+    for command in commands:
+        fingerprint = json.dumps(command, ensure_ascii=False, sort_keys=True)
+        if fingerprint not in fingerprints:
+            existing.append(command)
+            fingerprints.add(fingerprint)
+    response["commands"] = existing
+
+
+def _event_dict(event: Any) -> dict:
+    if isinstance(event, dict):
+        return event
+    return {
+        key: value
+        for key, value in vars(event).items()
+        if key == "type" or value or value == 0 or value is False
+    }
+
+
+def _collect_agent_events(events) -> dict:
     text_parts: list[str] = []
     tool_calls: list[dict] = []
     commands: list[dict] = []
     result_commands: list[dict] = []
-    confirmation: dict | None = None
+    interaction: dict | None = None
 
-    for event in agent.chat_stream_sse(_agent_message(message, document), session_id=session_id):
+    for raw_event in events:
+        event = _event_dict(raw_event)
         event_type = event.get("type")
         if event_type == "debug" and event.get("stage") == "request" and text_parts:
             # A new LLM turn supersedes narration from an earlier tool round or stop-check retry.
@@ -70,15 +111,23 @@ def run_agent_request(agent, message: str, document: dict, session_id: str) -> d
             text_parts.append(event["content"])
         elif event_type == "tool_call" and isinstance(event.get("name"), str):
             args = event.get("args") if isinstance(event.get("args"), dict) else {}
-            if event["name"].startswith("doc_"):
-                tool_calls.append({"name": event["name"], "args": args})
+            tool_calls.append({"name": event["name"], "args": args})
         elif event_type == "presentation":
             payload = event.get("payload")
             command = payload.get("command") if isinstance(payload, dict) else None
             if isinstance(command, dict):
                 commands.append(command)
+        elif event_type == "question":
+            options = event.get("options") if isinstance(event.get("options"), list) else []
+            interaction = {
+                "type": "ask_user",
+                "question": str(event.get("question", "")),
+                "options": options,
+                "multiSelect": bool(event.get("multi_select", False)),
+            }
         elif event_type == "confirmation_required":
-            confirmation = {
+            interaction = {
+                "type": "confirmation",
                 "toolName": event.get("tool_name", ""),
                 "args": event.get("args", {}),
                 "reason": event.get("reason", ""),
@@ -91,19 +140,50 @@ def run_agent_request(agent, message: str, document: dict, session_id: str) -> d
     if not commands:
         commands = result_commands
     assistant_message = "".join(text_parts).strip()
-    if not assistant_message:
-        assistant_message = (
-            "等待确认后继续执行。" if confirmation
-            else f"智能体已调用 {len(tool_calls)} 个文档工具并完成任务。"
-        )
+    if interaction and interaction["type"] == "ask_user":
+        assistant_message = interaction["question"]
+    elif interaction:
+        assistant_message = interaction["reason"] or "请确认是否继续执行。"
+    elif not assistant_message:
+        assistant_message = f"智能体已调用 {len(tool_calls)} 个文档工具并完成任务。"
+    status = "completed"
+    if interaction:
+        status = "input_required" if interaction["type"] == "ask_user" else "confirmation_required"
     response = {
+        "protocolVersion": "oag-ui/v1",
         "assistantMessage": assistant_message,
         "commands": commands,
-        "status": "confirmation_required" if confirmation else "completed",
+        "status": status,
         "toolCalls": tool_calls,
     }
-    if confirmation:
-        response["confirmation"] = confirmation
+    if interaction:
+        response["interaction"] = interaction
+    return response
+
+
+def run_agent_request(agent, message: str, document: dict, session_id: str) -> dict:
+    events = agent.chat_stream_sse(_agent_message(message, document), session_id=session_id)
+    return _collect_agent_events(events)
+
+
+def respond_to_agent(agent, session_id: str, answer: str | None,
+                     approved: bool | None) -> dict:
+    pending_tool = agent.pending_tool_name(session_id)
+    if not pending_tool:
+        raise ValueError("当前会话没有等待处理的智能体交互")
+    session_store = getattr(agent, "sessions", None)
+    before_count = len(session_store.get(session_id)) if session_store else 0
+    if pending_tool == "ask_user":
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("answer must be a non-empty string")
+        events = agent.confirm_tool(session_id, approved=True, answer=answer.strip())
+    else:
+        if not isinstance(approved, bool):
+            raise ValueError("approved must be a boolean")
+        events = agent.confirm_tool(session_id, approved=approved)
+    response = _collect_agent_events(events)
+    if session_store:
+        _merge_commands(response, _commands_from_messages(session_store.get(session_id)[before_count:]))
     return response
 
 
@@ -126,11 +206,12 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             "configured": bool(os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")),
             "error": _agent_error,
             "model": os.getenv("LLM_MODEL") or os.getenv("OPENAI_MODEL", ""),
+            "protocolVersion": "oag-ui/v1",
             "status": "ok",
         })
 
     def do_POST(self):
-        if self.path != "/api/agent/run":
+        if self.path not in {"/api/agent/run", "/api/agent/respond"}:
             self._send_json(404, {"error": "Not found"})
             return
         if not self._origin_allowed():
@@ -138,17 +219,26 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self._read_json()
-            message = body.get("message")
-            document = body.get("document")
             session_id = body.get("session_id") or "default"
-            if not isinstance(message, str) or not message.strip():
-                raise ValueError("message must be a non-empty string")
-            if not isinstance(document, dict):
-                raise ValueError("document must be an object")
             if not isinstance(session_id, str):
                 raise ValueError("session_id must be a string")
             with _agent_lock:
-                result = run_agent_request(_get_agent(), message.strip(), document, session_id[:200])
+                agent = _get_agent()
+                if self.path == "/api/agent/respond":
+                    result = respond_to_agent(
+                        agent,
+                        session_id[:200],
+                        body.get("answer"),
+                        body.get("approved"),
+                    )
+                else:
+                    message = body.get("message")
+                    document = body.get("document")
+                    if not isinstance(message, str) or not message.strip():
+                        raise ValueError("message must be a non-empty string")
+                    if not isinstance(document, dict):
+                        raise ValueError("document must be an object")
+                    result = run_agent_request(agent, message.strip(), document, session_id[:200])
             self._send_json(200, result)
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})

@@ -8,8 +8,29 @@ import {
 
 export type AgentToolCall = {
   args: Record<string, unknown>
-  name: DocCommand['name']
+  name: string
 }
+
+export type AgentQuestionOption = {
+  description?: string
+  label: string
+}
+
+export type AgentInteraction =
+  | {
+      multiSelect: boolean
+      options: AgentQuestionOption[]
+      question: string
+      type: 'ask_user'
+    }
+  | {
+      args: Record<string, unknown>
+      reason: string
+      toolName: string
+      type: 'confirmation'
+    }
+
+export type AgentRunStatus = 'completed' | 'confirmation_required' | 'input_required'
 
 export type AgentRunRequest = {
   document: DocumentModel
@@ -17,11 +38,20 @@ export type AgentRunRequest = {
   sessionId?: string
 }
 
+export type AgentRespondRequest = {
+  answer?: string
+  approved?: boolean
+  document: DocumentModel
+  sessionId?: string
+}
+
 export type AgentRunResponse = {
   assistantMessage: string
   document: DocumentModel
+  interaction?: AgentInteraction
   results: DocumentPatchResult[]
   source: 'local' | 'oag'
+  status: AgentRunStatus
   toolCalls: AgentToolCall[]
 }
 
@@ -29,10 +59,14 @@ type OagAgentRunPayload = {
   assistantMessage?: string
   commands?: unknown[]
   error?: string
+  interaction?: unknown
+  protocolVersion?: string
+  status?: AgentRunStatus
   toolCalls?: unknown[]
 }
 
 export interface DocumentAgentBridge {
+  respond?(request: AgentRespondRequest): Promise<AgentRunResponse>
   run(request: AgentRunRequest): Promise<AgentRunResponse>
 }
 
@@ -45,21 +79,41 @@ export class LocalPlanningAgentBridge implements DocumentAgentBridge {
       document,
       results,
       source: 'local',
+      status: 'completed',
       toolCalls: commands.map((command) => ({ name: command.name, args: command.args as Record<string, unknown> })),
     }
   }
 }
 
 export class OagHttpAgentBridge implements DocumentAgentBridge {
-  constructor(private endpoint: string, private sessionId = 'default') {}
+  private respondEndpoint: string
+
+  constructor(private endpoint: string, private sessionId = 'default', respondEndpoint?: string) {
+    this.respondEndpoint = respondEndpoint || endpoint.replace(/\/run\/?$/, '/respond')
+  }
 
   async run(request: AgentRunRequest): Promise<AgentRunResponse> {
-    const response = await fetch(this.endpoint, {
-      body: JSON.stringify({
-        document: request.document,
-        message: request.message,
-        session_id: request.sessionId || this.sessionId,
-      }),
+    const payload = await this.post(this.endpoint, {
+      document: request.document,
+      message: request.message,
+      session_id: request.sessionId || this.sessionId,
+    })
+    return applyOagPayload(request.document, payload)
+  }
+
+  async respond(request: AgentRespondRequest): Promise<AgentRunResponse> {
+    const payload = await this.post(this.respondEndpoint, {
+      answer: request.answer,
+      approved: request.approved,
+      document: request.document,
+      session_id: request.sessionId || this.sessionId,
+    })
+    return applyOagPayload(request.document, payload)
+  }
+
+  private async post(endpoint: string, body: Record<string, unknown>): Promise<OagAgentRunPayload> {
+    const response = await fetch(endpoint, {
+      body: JSON.stringify(body),
       headers: { 'Content-Type': 'application/json' },
       method: 'POST',
     })
@@ -67,20 +121,34 @@ export class OagHttpAgentBridge implements DocumentAgentBridge {
     if (!response.ok) {
       throw new Error(payload.error || `OAG bridge request failed: ${response.status}`)
     }
+    return payload
+  }
+}
 
-    const commands = (payload.commands || []).filter(isDocCommand)
-    const { document, results } = applyDocCommands(request.document, commands)
-    const toolCalls = (payload.toolCalls || []).filter(isAgentToolCall)
+function applyOagPayload(document: DocumentModel, payload: OagAgentRunPayload): AgentRunResponse {
+  if (payload.protocolVersion !== 'oag-ui/v1') {
+    throw new Error(`Unsupported OAG UI protocol: ${payload.protocolVersion || 'missing version'}`)
+  }
+  const commands = (payload.commands || []).filter(isDocCommand)
+  const applied = applyDocCommands(document, commands)
+  const toolCalls = (payload.toolCalls || []).filter(isAgentToolCall)
+  const interaction = isAgentInteraction(payload.interaction) ? payload.interaction : undefined
+  const status = isAgentRunStatus(payload.status) ? payload.status : 'completed'
+  if (status !== 'completed' && !interaction) {
+    throw new Error(`OAG response ${status} is missing its interaction payload`)
+  }
 
-    return {
-      assistantMessage: payload.assistantMessage || buildAssistantMessage(commands, results),
-      document,
-      results,
-      source: 'oag',
-      toolCalls: toolCalls.length
-        ? toolCalls
-        : commands.map((command) => ({ name: command.name, args: command.args as Record<string, unknown> })),
-    }
+  return {
+    assistantMessage: payload.assistantMessage
+      || (interaction?.type === 'ask_user' ? interaction.question : buildAssistantMessage(commands, applied.results)),
+    document: applied.document,
+    interaction,
+    results: applied.results,
+    source: 'oag',
+    status,
+    toolCalls: toolCalls.length
+      ? toolCalls
+      : commands.map((command) => ({ name: command.name, args: command.args as Record<string, unknown> })),
   }
 }
 
@@ -109,7 +177,38 @@ function isDocCommand(value: unknown): value is DocCommand {
 }
 
 function isAgentToolCall(value: unknown): value is AgentToolCall {
-  return isDocCommand(value)
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as { args?: unknown; name?: unknown }
+  return typeof candidate.name === 'string'
+    && !!candidate.name
+    && !!candidate.args
+    && typeof candidate.args === 'object'
+    && !Array.isArray(candidate.args)
+}
+
+function isAgentInteraction(value: unknown): value is AgentInteraction {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as Record<string, unknown>
+  if (candidate.type === 'ask_user') {
+    return typeof candidate.question === 'string'
+      && Array.isArray(candidate.options)
+      && candidate.options.every((option) => {
+        if (!option || typeof option !== 'object') return false
+        const item = option as Record<string, unknown>
+        return typeof item.label === 'string'
+          && (item.description === undefined || typeof item.description === 'string')
+      })
+      && typeof candidate.multiSelect === 'boolean'
+  }
+  return candidate.type === 'confirmation'
+    && typeof candidate.toolName === 'string'
+    && typeof candidate.reason === 'string'
+    && !!candidate.args
+    && typeof candidate.args === 'object'
+}
+
+function isAgentRunStatus(value: unknown): value is AgentRunStatus {
+  return value === 'completed' || value === 'input_required' || value === 'confirmation_required'
 }
 
 async function parseOagResponse(response: Response): Promise<OagAgentRunPayload> {

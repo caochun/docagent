@@ -40,12 +40,14 @@ npm run dev
 
 打开 `http://127.0.0.1:5180/`。前端将用户需求和当前文档发送到本地 OAG 服务，
 OAG 使用配置的 LLM 选择并调用文档工具，前端再执行返回的结构化命令。
+前后端交互及 `ask_user` 暂停/恢复流程见 `docs/agent-protocol.md`。
 
 ## 检查
 
 ```bash
 npm run lint
 npm run build
+npm run test:agent
 ```
 
 ## OAG LLM 配置
